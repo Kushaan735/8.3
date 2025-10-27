@@ -1,0 +1,154 @@
+const express = require('express');
+const jwt = require('jsonwebtoken');
+const app = express();
+const PORT = 3000;
+
+// --- CONFIGURATION ---
+const JWT_SECRET = 'rbac-super-secret-key';
+
+// Mock database: Roles are assigned here
+const MOCK_USERS = [
+    { id: 101, username: 'admin', email: 'admin@corp.com', password: 'password123', role: 'admin' },
+    { id: 102, username: 'manager', email: 'manager@corp.com', password: 'password123', role: 'manager' },
+    { id: 103, username: 'basic', email: 'basic@corp.com', password: 'password123', role: 'basic' },
+];
+
+// Middleware to parse JSON bodies
+app.use(express.json());
+
+
+// =======================================================
+// 1. JWT GENERATION (LOGIN ROUTE)
+// =======================================================
+app.post('/api/login', (req, res) => {
+    const { username, password } = req.body;
+    const user = MOCK_USERS.find(
+        u => u.username === username && u.password === password
+    );
+
+    if (!user) {
+        return res.status(401).json({ message: 'Invalid credentials' });
+    }
+
+    // CRITICAL: Include the user's role in the JWT payload
+    const payload = {
+        userId: user.id,
+        username: user.username,
+        role: user.role // <-- Role is now included!
+    };
+
+    const token = jwt.sign(payload, JWT_SECRET, { expiresIn: '1h' });
+
+    res.json({
+        message: 'Login successful. Role granted: ' + user.role,
+        token: token,
+    });
+});
+
+
+// =======================================================
+// 2. JWT VERIFICATION MIDDLEWARE (Authentication)
+// =======================================================
+// This is the same token verification from the previous example
+function verifyToken(req, res, next) {
+    const authHeader = req.headers['authorization'];
+
+    if (!authHeader) {
+        return res.status(401).json({ message: 'Access Denied: No token provided' });
+    }
+
+    const token = authHeader.split(' ')[1];
+
+    if (!token) {
+        return res.status(401).json({ message: 'Access Denied: Token format is incorrect' });
+    }
+
+    try {
+        const decoded = jwt.verify(token, JWT_SECRET);
+        // CRITICAL: Attach the decoded payload (including the role) to the request object
+        req.user = decoded; 
+        next();
+    } catch (err) {
+        return res.status(403).json({ message: 'Forbidden: Invalid or expired token' });
+    }
+}
+
+
+// =======================================================
+// 3. ROLE CHECKING MIDDLEWARE (Authorization)
+// =======================================================
+/**
+ * Factory function that creates an Express middleware to check user roles.
+ * @param {string[]} requiredRoles - An array of roles allowed to access the resource.
+ */
+function checkRole(requiredRoles) {
+    return (req, res, next) => {
+        // req.user is guaranteed to exist and contain the 'role' field
+        // because verifyToken runs immediately before this middleware.
+        const userRole = req.user.role; 
+
+        // Check if the user's role is in the list of allowed roles
+        if (!requiredRoles.includes(userRole)) {
+            // Role is insufficient, deny access (403 Forbidden)
+            return res.status(403).json({ 
+                message: 'Authorization Failed: You do not have the required role to access this resource.',
+                yourRole: userRole,
+                requiredRoles: requiredRoles,
+            });
+        }
+        
+        // Role is authorized, proceed to the route handler
+        next();
+    };
+}
+
+
+// =======================================================
+// 4. PROTECTED ROUTES WITH RBAC
+// =======================================================
+
+// --- ROUTE 1: ADMIN ONLY ---
+// Requires: JWT + Role must be 'admin'
+app.get('/api/admin/dashboard', 
+    verifyToken, 
+    checkRole(['admin']), // Only 'admin' role allowed
+    (req, res) => {
+        res.json({
+            message: `Admin Dashboard access granted to ${req.user.username} (Role: ${req.user.role})`,
+            data: { sensitive_config: "System-Wide Configuration Data" }
+        });
+});
+
+// --- ROUTE 2: MANAGEMENT ACCESS ---
+// Requires: JWT + Role must be 'admin' OR 'manager'
+app.get('/api/manager/reports', 
+    verifyToken, 
+    checkRole(['admin', 'manager']), // Both 'admin' and 'manager' roles allowed
+    (req, res) => {
+        res.json({
+            message: `Management Reports access granted to ${req.user.username} (Role: ${req.user.role})`,
+            data: { monthly_sales: "500k", weekly_traffic: "90k" }
+        });
+});
+
+// --- ROUTE 3: BASIC USER ACCESS (General Protected Route) ---
+// Requires: JWT + Role must be 'admin', 'manager', OR 'basic'
+app.get('/api/user/profile', 
+    verifyToken, 
+    checkRole(['admin', 'manager', 'basic']), // All authenticated users can access
+    (req, res) => {
+        res.json({
+            message: `User Profile access granted to ${req.user.username} (Role: ${req.user.role})`,
+            data: { user_id: req.user.userId, username: req.user.username }
+        });
+});
+
+
+// --- SERVER STARTUP ---
+app.listen(PORT, () => {
+    console.log(`RBAC Auth Server running on http://localhost:${PORT}`);
+    console.log('--- Test Credentials ---');
+    console.log('Admin: admin / password123');
+    console.log('Manager: manager / password123');
+    console.log('Basic: basic / password123');
+});
